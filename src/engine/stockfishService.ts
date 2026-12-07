@@ -31,7 +31,11 @@ class StockfishService {
   private ensureWorker(): Worker {
     if (this.worker) return this.worker;
 
-    const workerUrl = new URL('stockfish/stockfish-19-lite-single.js', document.baseURI);
+    const wasmUrl = new URL('stockfish/stockfish-19-lite-single.wasm', document.baseURI).href;
+    const workerUrl = new URL(
+      `stockfish/stockfish-worker.js#${encodeURIComponent(wasmUrl)}`,
+      document.baseURI
+    );
     const worker = new Worker(workerUrl);
 
     worker.onmessage = (event: MessageEvent) => {
