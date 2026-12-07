@@ -3,7 +3,7 @@ import { Chess, type Square } from 'chess.js';
 import { Crown, Palette, Volume2, VolumeX } from 'lucide-react';
 import { ChessBoard } from './components/ChessBoard';
 import { ControlPanel } from './components/ControlPanel';
-import { NewGameModal } from './components/NewGameModal';
+import { NewGameModal, type NewGamePayload } from './components/NewGameModal';
 import { PlayerStrip } from './components/PlayerStrip';
 import {
   computeUndoCount,
@@ -16,6 +16,15 @@ import {
   needsPromotion,
 } from './engine/chessSession';
 import { applyMoveClock, createInitialClock, getTimeControlPreset } from './engine/clockUtils';
+import {
+  extractRoomCode,
+  getDefaultWsUrl,
+  loadSeatToken,
+  OnlineChessClient,
+  saveSeatToken,
+  saveWsUrl,
+  type OnlineConnectionStatus,
+} from './engine/onlineClient';
 import { soundManager } from './engine/sound';
 import { isStockfishCancelled, stockfishService } from './engine/stockfishService';
 import { useChessClock } from './hooks/useChessClock';
@@ -25,14 +34,12 @@ import {
   type BoardThemeId,
   type ClockState,
   type ColorChoice,
-  type DifficultyId,
   type GameConfig,
-  type GameMode,
   type HintResult,
   type MoveRecord,
   type PlayerColor,
-  type TimeControlId,
 } from './types/chess';
+import type { OnlineRoomSnapshot } from './types/online';
 
 const SESSION_STORAGE_KEY = 'chess.session.v1';
 const THEME_STORAGE_KEY = 'chess.theme.v1';
@@ -44,6 +51,11 @@ interface SavedSession {
   flipped: boolean;
   timeoutLoser: PlayerColor | null;
   resignedBy: PlayerColor | null;
+}
+
+interface OnlineSessionState {
+  room: OnlineRoomSnapshot;
+  yourColor: PlayerColor;
 }
 
 function resolvePlayerColor(choice: ColorChoice): PlayerColor {
@@ -81,7 +93,6 @@ function loadSavedSession(): SavedSession {
     if (!parsed.config || !Array.isArray(parsed.moves) || !parsed.clock) {
       return fallback;
     }
-    // Validate moves by replaying them
     const chess = createChessFromMoves(parsed.moves);
     const hasClock = getTimeControlPreset(parsed.config.timeControlId).initialMs > 0;
     const isOver = Boolean(parsed.timeoutLoser || parsed.resignedBy || chess.isGameOver());
@@ -116,9 +127,43 @@ function loadSavedTheme(): BoardThemeId {
   return 'wood';
 }
 
+function updateUrlRoomParam(roomCode: string | null): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (roomCode) {
+    url.searchParams.set('room', roomCode);
+  } else {
+    url.searchParams.delete('room');
+  }
+  window.history.replaceState({}, '', url.toString());
+}
+
+function playMoveSound(chessAfter: Chess, lastMove?: MoveRecord): void {
+  if (chessAfter.isGameOver()) {
+    soundManager.play('gameOver');
+    return;
+  }
+  if (chessAfter.inCheck()) {
+    soundManager.play('check');
+    return;
+  }
+  if (lastMove) {
+    if (lastMove.san.startsWith('O-O')) {
+      soundManager.play('castle');
+      return;
+    }
+    if (lastMove.san.includes('x')) {
+      soundManager.play('capture');
+      return;
+    }
+  }
+  soundManager.play('move');
+}
+
 export function App() {
   const initialSession = useMemo(() => loadSavedSession(), []);
 
+  // Offline / Bot / Local 2P state
   const [config, setConfig] = useState<GameConfig>(initialSession.config);
   const [moves, setMoves] = useState<MoveRecord[]>(initialSession.moves);
   const [clock, setClock] = useState<ClockState>(initialSession.clock);
@@ -126,6 +171,12 @@ export function App() {
   const [timeoutLoser, setTimeoutLoser] = useState<PlayerColor | null>(initialSession.timeoutLoser);
   const [resignedBy, setResignedBy] = useState<PlayerColor | null>(initialSession.resignedBy);
 
+  // Online mode state (kept separate so offline state in localStorage is preserved)
+  const [onlineSession, setOnlineSession] = useState<OnlineSessionState | null>(null);
+  const [onlineClock, setOnlineClock] = useState<ClockState>(() => createInitialClock('none'));
+  const [onlineConnection, setOnlineConnection] = useState<OnlineConnectionStatus>('disconnected');
+
+  // Shared UI state
   const [themeId, setThemeId] = useState<BoardThemeId>(() => loadSavedTheme());
   const [muted, setMuted] = useState<boolean>(() => soundManager.isMuted());
   const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
@@ -141,16 +192,32 @@ export function App() {
   const [newGameModalOpen, setNewGameModalOpen] = useState(false);
 
   const gameGenerationRef = useRef(0);
+  const onlineSessionRef = useRef<OnlineSessionState | null>(null);
+  onlineSessionRef.current = onlineSession;
+  const onlineClientRef = useRef<OnlineChessClient | null>(null);
 
-  const chess = useMemo(() => createChessFromMoves(moves), [moves]);
-  const outcome = useMemo(
-    () => getGameOutcome(chess, { timeoutLoser, resignedBy }),
-    [chess, timeoutLoser, resignedBy]
-  );
+  const isOnline = onlineSession !== null;
+  const activeMoves = isOnline ? onlineSession.room.moves : moves;
+  const activeTimeControlId = isOnline ? onlineSession.room.timeControlId : config.timeControlId;
+  const activeClock = isOnline ? onlineClock : clock;
+
+  const chess = useMemo(() => createChessFromMoves(activeMoves), [activeMoves]);
+
+  const outcome = useMemo(() => {
+    if (isOnline) {
+      return getGameOutcome(chess, {
+        timeoutLoser: onlineSession.room.timeoutLoser,
+        resignedBy: onlineSession.room.resignedBy,
+        agreedDraw: onlineSession.room.agreedDraw,
+      });
+    }
+    return getGameOutcome(chess, { timeoutLoser, resignedBy });
+  }, [isOnline, onlineSession, chess, timeoutLoser, resignedBy]);
+
   const isGameOver = outcome.status !== 'playing';
   const timeControl = useMemo(
-    () => getTimeControlPreset(config.timeControlId),
-    [config.timeControlId]
+    () => getTimeControlPreset(activeTimeControlId),
+    [activeTimeControlId]
   );
   const hasClock = timeControl.initialMs > 0;
   const currentTurn = chess.turn();
@@ -163,12 +230,12 @@ export function App() {
   const checkedKingSquare = useMemo(() => getCheckedKingSquare(chess), [chess]);
   const capturedMaterial = useMemo(() => getCapturedMaterial(chess), [chess]);
   const lastMove = useMemo(() => {
-    if (moves.length === 0) return null;
-    const last = moves[moves.length - 1];
+    if (activeMoves.length === 0) return null;
+    const last = activeMoves[activeMoves.length - 1];
     return { from: last.from, to: last.to };
-  }, [moves]);
+  }, [activeMoves]);
 
-  // Persist session state
+  // Persist offline session state
   useEffect(() => {
     try {
       const payload: SavedSession = {
@@ -194,18 +261,114 @@ export function App() {
     }
   }, [themeId]);
 
-  // Pre-warm Stockfish worker when in bot mode
+  // Initialize WebSocket client & auto-join ?room=XXXXXX on mount
   useEffect(() => {
-    if (config.mode === 'bot') {
-      void stockfishService.init().catch(() => {
-        // Error will be surfaced cleanly if a search fails
-      });
-    }
-  }, [config.mode]);
+    const client = new OnlineChessClient({
+      onStatusChange: (status) => {
+        setOnlineConnection(status);
+      },
+      onSocketError: (message) => {
+        setEngineError(message);
+      },
+      onMessage: (msg) => {
+        if (msg.type === 'error') {
+          setEngineError(msg.message);
+          if (msg.code === 'ROOM_NOT_FOUND' || msg.code === 'ROOM_FULL') {
+            client.setActiveRoom(null);
+            updateUrlRoomParam(null);
+            setOnlineSession(null);
+          }
+          return;
+        }
 
-  const handleTimeout = useCallback(
+        if (msg.type === 'room_joined') {
+          saveSeatToken(msg.roomCode, msg.seatToken);
+          client.setActiveRoom(msg.roomCode, msg.seatToken);
+          updateUrlRoomParam(msg.roomCode);
+
+          setEngineError(null);
+          setSelectedSquare(null);
+          setPendingPromotion(null);
+          setHint(null);
+          setIsHintLoading(false);
+          setIsBotThinking(false);
+          setFlipped(msg.yourColor === 'b');
+          setOnlineSession({ room: msg.state, yourColor: msg.yourColor });
+          setOnlineClock({
+            w: msg.state.clock.w,
+            b: msg.state.clock.b,
+            active: msg.state.clock.active,
+            running: msg.state.clock.running,
+          });
+          return;
+        }
+
+        if (msg.type === 'room_state') {
+          const prev = onlineSessionRef.current;
+          if (!prev) return;
+
+          const prevMovesLen = prev.room.moves.length;
+          const nextMovesLen = msg.state.moves.length;
+
+          if (nextMovesLen !== prevMovesLen) {
+            setSelectedSquare(null);
+            setPendingPromotion(null);
+            setHint(null);
+          }
+
+          if (nextMovesLen > prevMovesLen) {
+            const nextChess = createChessFromMoves(msg.state.moves);
+            playMoveSound(nextChess, msg.state.moves[nextMovesLen - 1]);
+          } else if (
+            prev.room.status !== 'finished' &&
+            msg.state.status === 'finished'
+          ) {
+            soundManager.play('gameOver');
+          }
+
+          setOnlineSession({ room: msg.state, yourColor: prev.yourColor });
+          setOnlineClock({
+            w: msg.state.clock.w,
+            b: msg.state.clock.b,
+            active: msg.state.clock.active,
+            running: msg.state.clock.running,
+          });
+        }
+      },
+    });
+
+    onlineClientRef.current = client;
+
+    const params = new URLSearchParams(window.location.search);
+    const roomParam = params.get('room');
+    if (roomParam) {
+      const code = extractRoomCode(roomParam);
+      if (code.length >= 4) {
+        const wsUrl = getDefaultWsUrl();
+        client.connectAndSend(wsUrl, {
+          type: 'join_room',
+          roomCode: code,
+          seatToken: loadSeatToken(code),
+        });
+      }
+    }
+
+    return () => {
+      client.disconnect();
+      onlineClientRef.current = null;
+    };
+  }, []);
+
+  // Pre-warm Stockfish worker when in bot mode or online training hints
+  useEffect(() => {
+    if ((!isOnline && config.mode === 'bot') || (isOnline && onlineSession.room.allowHints)) {
+      void stockfishService.init().catch(() => {});
+    }
+  }, [isOnline, config.mode, onlineSession?.room.allowHints]);
+
+  const handleOfflineTimeout = useCallback(
     (loser: PlayerColor) => {
-      if (isGameOver) return;
+      if (isOnline || isGameOver) return;
       stockfishService.cancelPending();
       setIsBotThinking(false);
       setIsHintLoading(false);
@@ -214,17 +377,20 @@ export function App() {
       setTimeoutLoser(loser);
       soundManager.play('gameOver');
     },
-    [isGameOver]
+    [isOnline, isGameOver]
   );
 
   useChessClock({
-    enabled: hasClock && !isGameOver,
-    clock,
-    setClock,
-    onTimeout: handleTimeout,
+    enabled:
+      hasClock &&
+      !isGameOver &&
+      (!isOnline || onlineSession.room.status === 'playing'),
+    clock: activeClock,
+    setClock: isOnline ? setOnlineClock : setClock,
+    onTimeout: isOnline ? () => {} : handleOfflineTimeout,
   });
 
-  const commitMove = useCallback(
+  const commitOfflineMove = useCallback(
     (from: Square, to: Square, promotion?: 'q' | 'r' | 'b' | 'n'): boolean => {
       const temp = new Chess(chess.fen());
       let moveResult;
@@ -264,27 +430,16 @@ export function App() {
       setPendingPromotion(null);
       setHint(null);
       setEngineError(null);
-
-      if (nextOver) {
-        soundManager.play('gameOver');
-      } else if (temp.inCheck()) {
-        soundManager.play('check');
-      } else if (moveResult.isKingsideCastle() || moveResult.isQueensideCastle()) {
-        soundManager.play('castle');
-      } else if (moveResult.isCapture() || moveResult.isEnPassant()) {
-        soundManager.play('capture');
-      } else {
-        soundManager.play('move');
-      }
+      playMoveSound(temp, record);
 
       return true;
     },
     [chess, clock, timeControl.incrementMs, hasClock]
   );
 
-  // Trigger Stockfish bot move when it's the bot's turn
+  // Trigger Stockfish bot move when in offline bot mode
   useEffect(() => {
-    if (config.mode !== 'bot' || isGameOver || currentTurn === config.playerColor) {
+    if (isOnline || config.mode !== 'bot' || isGameOver || currentTurn === config.playerColor) {
       return;
     }
 
@@ -300,7 +455,7 @@ export function App() {
       .then((botMove) => {
         if (cancelled || gen !== gameGenerationRef.current) return;
         setIsBotThinking(false);
-        commitMove(
+        commitOfflineMove(
           botMove.from,
           botMove.to,
           botMove.promotion as 'q' | 'r' | 'b' | 'n' | undefined
@@ -317,12 +472,24 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [config.mode, config.playerColor, config.difficulty, currentTurn, isGameOver, chess, commitMove]);
+  }, [
+    isOnline,
+    config.mode,
+    config.playerColor,
+    config.difficulty,
+    currentTurn,
+    isGameOver,
+    chess,
+    commitOfflineMove,
+  ]);
 
-  const isHumanTurn =
-    !isGameOver &&
-    !isBotThinking &&
-    (config.mode === 'local' || currentTurn === config.playerColor);
+  const isHumanTurn = isOnline
+    ? onlineSession.room.status === 'playing' &&
+      !isGameOver &&
+      currentTurn === onlineSession.yourColor
+    : !isGameOver &&
+      !isBotThinking &&
+      (config.mode === 'local' || currentTurn === config.playerColor);
 
   const attemptUserMove = useCallback(
     (from: Square, to: Square) => {
@@ -331,7 +498,6 @@ export function App() {
       const targets = getLegalTargets(chess, from);
       const target = targets.find((t) => t.square === to);
       if (!target) {
-        // If clicked own piece instead, select it
         const clickedPiece = chess.get(to);
         if (clickedPiece && clickedPiece.color === currentTurn) {
           setSelectedSquare(to);
@@ -350,9 +516,16 @@ export function App() {
         return;
       }
 
-      commitMove(from, to);
+      if (isOnline) {
+        setSelectedSquare(null);
+        setHint(null);
+        onlineClientRef.current?.send({ type: 'make_move', from, to });
+        return;
+      }
+
+      commitOfflineMove(from, to);
     },
-    [isHumanTurn, chess, currentTurn, commitMove]
+    [isHumanTurn, chess, currentTurn, isOnline, commitOfflineMove]
   );
 
   const handleSelectSquare = useCallback(
@@ -384,10 +557,36 @@ export function App() {
 
   const handleChoosePromotion = (piece: 'q' | 'r' | 'b' | 'n') => {
     if (!pendingPromotion) return;
-    commitMove(pendingPromotion.from, pendingPromotion.to, piece);
+    if (isOnline) {
+      const { from, to } = pendingPromotion;
+      setPendingPromotion(null);
+      setSelectedSquare(null);
+      setHint(null);
+      onlineClientRef.current?.send({
+        type: 'make_move',
+        from,
+        to,
+        promotion: piece,
+      });
+      return;
+    }
+    commitOfflineMove(pendingPromotion.from, pendingPromotion.to, piece);
   };
 
   const handleUndo = () => {
+    if (isOnline) {
+      if (
+        onlineSession.room.status !== 'playing' ||
+        activeMoves.length === 0 ||
+        onlineSession.room.pendingUndoFrom
+      ) {
+        return;
+      }
+      onlineClientRef.current?.send({ type: 'request_undo' });
+      soundManager.play('click');
+      return;
+    }
+
     const undoCount = computeUndoCount(
       config.mode,
       currentTurn,
@@ -428,8 +627,10 @@ export function App() {
     soundManager.play('click');
   };
 
+  const canUseHint = isOnline ? onlineSession.room.allowHints && isHumanTurn : isHumanTurn;
+
   const handleRequestHint = () => {
-    if (!isHumanTurn || isHintLoading) return;
+    if (!canUseHint || isHintLoading) return;
 
     const gen = gameGenerationRef.current;
     const fen = chess.fen();
@@ -453,6 +654,11 @@ export function App() {
 
   const handleResign = () => {
     if (isGameOver) return;
+    if (isOnline) {
+      onlineClientRef.current?.send({ type: 'resign' });
+      return;
+    }
+
     gameGenerationRef.current += 1;
     stockfishService.cancelPending();
     setIsBotThinking(false);
@@ -467,42 +673,80 @@ export function App() {
     soundManager.play('gameOver');
   };
 
-  const startNewGame = (settings: {
-    mode: Exclude<GameMode, 'online'>;
-    difficulty: DifficultyId;
-    colorChoice: ColorChoice;
-    timeControlId: TimeControlId;
-  }) => {
-    const resolvedColor =
-      settings.mode === 'bot' ? resolvePlayerColor(settings.colorChoice) : 'w';
-
-    gameGenerationRef.current += 1;
-    void stockfishService.newGame();
-
-    setConfig({
-      mode: settings.mode,
-      difficulty: settings.difficulty,
-      colorChoice: settings.colorChoice,
-      playerColor: resolvedColor,
-      timeControlId: settings.timeControlId,
-    });
-    setMoves([]);
-    setClock(createInitialClock(settings.timeControlId));
-    setFlipped(settings.mode === 'bot' && resolvedColor === 'b');
-    setTimeoutLoser(null);
-    setResignedBy(null);
+  const leaveOnlineRoom = useCallback(() => {
+    onlineClientRef.current?.disconnect();
+    setOnlineSession(null);
+    updateUrlRoomParam(null);
     setSelectedSquare(null);
     setPendingPromotion(null);
     setHint(null);
+    setEngineError(null);
+    setFlipped(config.mode === 'bot' && config.playerColor === 'b');
+  }, [config.mode, config.playerColor]);
+
+  const handleStartNewGame = (payload: NewGamePayload) => {
+    gameGenerationRef.current += 1;
+    stockfishService.cancelPending();
     setIsBotThinking(false);
     setIsHintLoading(false);
+    setPendingPromotion(null);
+    setSelectedSquare(null);
+    setHint(null);
     setEngineError(null);
     setNewGameModalOpen(false);
     soundManager.play('click');
+
+    if (payload.mode === 'online') {
+      saveWsUrl(payload.wsUrl);
+      if (payload.action === 'create') {
+        onlineClientRef.current?.connectAndSend(payload.wsUrl, {
+          type: 'create_room',
+          colorChoice: payload.colorChoice,
+          timeControlId: payload.timeControlId,
+          allowHints: payload.allowHints,
+        });
+      } else {
+        onlineClientRef.current?.connectAndSend(payload.wsUrl, {
+          type: 'join_room',
+          roomCode: payload.roomCode,
+          seatToken: loadSeatToken(payload.roomCode),
+        });
+      }
+      return;
+    }
+
+    // Switching back to offline bot/local mode
+    onlineClientRef.current?.disconnect();
+    setOnlineSession(null);
+    updateUrlRoomParam(null);
+
+    const resolvedColor =
+      payload.mode === 'bot' ? resolvePlayerColor(payload.colorChoice) : 'w';
+
+    void stockfishService.newGame();
+
+    setConfig({
+      mode: payload.mode,
+      difficulty: payload.difficulty,
+      colorChoice: payload.colorChoice,
+      playerColor: resolvedColor,
+      timeControlId: payload.timeControlId,
+    });
+    setMoves([]);
+    setClock(createInitialClock(payload.timeControlId));
+    setFlipped(payload.mode === 'bot' && resolvedColor === 'b');
+    setTimeoutLoser(null);
+    setResignedBy(null);
   };
 
   const handleRematch = () => {
-    startNewGame({
+    if (isOnline) {
+      onlineClientRef.current?.send({ type: 'request_rematch' });
+      soundManager.play('click');
+      return;
+    }
+
+    handleStartNewGame({
       mode: config.mode,
       difficulty: config.difficulty,
       colorChoice: config.colorChoice,
@@ -527,11 +771,33 @@ export function App() {
   const bottomColor: PlayerColor = flipped ? 'b' : 'w';
 
   const getPlayerInfo = (color: PlayerColor) => {
+    if (isOnline) {
+      const isMe = color === onlineSession.yourColor;
+      const connected = onlineSession.room.presence[color];
+      const connectionStatus: 'online' | 'offline' | 'waiting' = isMe
+        ? onlineConnection === 'connected'
+          ? 'online'
+          : 'offline'
+        : onlineSession.room.status === 'waiting'
+          ? 'waiting'
+          : connected
+            ? 'online'
+            : 'offline';
+
+      return {
+        name: isMe ? 'Вы' : 'Друг',
+        subtitle: color === 'w' ? 'Белые' : 'Чёрные',
+        isBot: false,
+        connectionStatus,
+      };
+    }
+
     if (config.mode === 'local') {
       return {
         name: color === 'w' ? 'Белые' : 'Чёрные',
         subtitle: 'За одним экраном',
         isBot: false,
+        connectionStatus: undefined,
       };
     }
 
@@ -540,6 +806,7 @@ export function App() {
         name: 'Вы',
         subtitle: color === 'w' ? 'Белые' : 'Чёрные',
         isBot: false,
+        connectionStatus: undefined,
       };
     }
 
@@ -547,26 +814,40 @@ export function App() {
       name: `Stockfish · ${difficultyPreset.label}`,
       subtitle: difficultyPreset.eloLabel,
       isBot: true,
+      connectionStatus: undefined,
     };
   };
 
   const topInfo = getPlayerInfo(topColor);
   const bottomInfo = getPlayerInfo(bottomColor);
 
-  const undoCountAvailable = computeUndoCount(
-    config.mode,
-    currentTurn,
-    config.playerColor,
-    moves.length,
-    isBotThinking,
-    isGameOver
-  );
+  const canUndo = isOnline
+    ? onlineSession.room.status === 'playing' &&
+      activeMoves.length > 0 &&
+      !onlineSession.room.pendingUndoFrom
+    : computeUndoCount(
+        config.mode,
+        currentTurn,
+        config.playerColor,
+        moves.length,
+        isBotThinking,
+        isGameOver
+      ) > 0;
 
   const canControlColor: PlayerColor | 'both' | null = isHumanTurn
-    ? config.mode === 'local'
-      ? currentTurn
-      : config.playerColor
+    ? isOnline
+      ? onlineSession.yourColor
+      : config.mode === 'local'
+        ? currentTurn
+        : config.playerColor
     : null;
+
+  const shareUrl = useMemo(() => {
+    if (!onlineSession || typeof window === 'undefined') return '';
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', onlineSession.room.roomCode);
+    return url.toString();
+  }, [onlineSession]);
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-slate-950 via-slate-950 to-slate-900 text-slate-100 flex flex-col">
@@ -582,9 +863,11 @@ export function App() {
                 Шахматы
               </h1>
               <p className="text-xs text-slate-400 leading-tight">
-                {config.mode === 'bot'
-                  ? `Против Stockfish (${difficultyPreset.label})`
-                  : 'Игра вдвоём на одном устройстве'}
+                {isOnline
+                  ? `Онлайн · Комната ${onlineSession.room.roomCode}`
+                  : config.mode === 'bot'
+                    ? `Против Stockfish (${difficultyPreset.label})`
+                    : 'Игра вдвоём на одном устройстве'}
                 {hasClock ? ` · ${timeControl.shortLabel}` : ''}
               </p>
             </div>
@@ -645,20 +928,22 @@ export function App() {
       {/* Main Content */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
         {engineError && (
-          <div className="mb-4 px-4 py-2.5 rounded-xl bg-red-950/70 border border-red-500/40 text-red-200 text-sm flex items-center justify-between gap-3">
+          <div
+            data-testid="error-banner"
+            className="mb-4 px-4 py-2.5 rounded-xl bg-red-950/70 border border-red-500/40 text-red-200 text-sm flex items-center justify-between gap-3"
+          >
             <span>{engineError}</span>
             <button
               type="button"
               onClick={() => {
                 setEngineError(null);
-                // Force re-trigger by nudging state if bot turn
-                if (config.mode === 'bot' && !isGameOver && currentTurn !== config.playerColor) {
+                if (!isOnline && config.mode === 'bot' && !isGameOver && currentTurn !== config.playerColor) {
                   setMoves((prev) => [...prev]);
                 }
               }}
               className="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-xs font-semibold cursor-pointer"
             >
-              Повторить
+              Скрыть
             </button>
           </div>
         )}
@@ -671,10 +956,15 @@ export function App() {
               name={topInfo.name}
               subtitle={topInfo.subtitle}
               color={topColor}
-              isActiveTurn={!isGameOver && currentTurn === topColor}
+              isActiveTurn={
+                !isGameOver &&
+                (!isOnline || onlineSession.room.status === 'playing') &&
+                currentTurn === topColor
+              }
               isThinking={topInfo.isBot && isBotThinking}
+              connectionStatus={topInfo.connectionStatus}
               hasClock={hasClock}
-              clockMs={clock[topColor]}
+              clockMs={activeClock[topColor]}
               capturedPieces={
                 topColor === 'w'
                   ? capturedMaterial.capturedByWhite
@@ -710,10 +1000,15 @@ export function App() {
               name={bottomInfo.name}
               subtitle={bottomInfo.subtitle}
               color={bottomColor}
-              isActiveTurn={!isGameOver && currentTurn === bottomColor}
+              isActiveTurn={
+                !isGameOver &&
+                (!isOnline || onlineSession.room.status === 'playing') &&
+                currentTurn === bottomColor
+              }
               isThinking={bottomInfo.isBot && isBotThinking}
+              connectionStatus={bottomInfo.connectionStatus}
               hasClock={hasClock}
-              clockMs={clock[bottomColor]}
+              clockMs={activeClock[bottomColor]}
               capturedPieces={
                 bottomColor === 'w'
                   ? capturedMaterial.capturedByWhite
@@ -730,15 +1025,41 @@ export function App() {
           {/* Right column: Controls & Move History */}
           <div className="w-full max-w-[620px] mx-auto lg:max-w-none lg:h-full">
             <ControlPanel
-              moves={moves}
+              moves={activeMoves}
               outcome={outcome}
-              isBotMode={config.mode === 'bot'}
+              isBotMode={!isOnline && config.mode === 'bot'}
               isBotThinking={isBotThinking}
               isHintLoading={isHintLoading}
               hint={hint}
-              canUndo={undoCountAvailable > 0}
-              canRequestHint={isHumanTurn}
-              canResign={!isGameOver && moves.length > 0}
+              canUndo={canUndo}
+              canRequestHint={canUseHint}
+              hintDisabledReason={
+                isOnline && !onlineSession.room.allowHints
+                  ? 'Подсказки отключены в обычной онлайн-партии'
+                  : undefined
+              }
+              canResign={
+                !isGameOver &&
+                (isOnline ? onlineSession.room.status === 'playing' : moves.length > 0)
+              }
+              online={
+                isOnline
+                  ? {
+                      room: onlineSession.room,
+                      yourColor: onlineSession.yourColor,
+                      connectionStatus: onlineConnection,
+                      shareUrl,
+                      onRespondUndo: (accept) =>
+                        onlineClientRef.current?.send({ type: 'respond_undo', accept }),
+                      onOfferDraw: () => onlineClientRef.current?.send({ type: 'offer_draw' }),
+                      onRespondDraw: (accept) =>
+                        onlineClientRef.current?.send({ type: 'respond_draw', accept }),
+                      onRespondRematch: (accept) =>
+                        onlineClientRef.current?.send({ type: 'respond_rematch', accept }),
+                      onLeaveRoom: leaveOnlineRoom,
+                    }
+                  : undefined
+              }
               onRequestHint={handleRequestHint}
               onUndo={handleUndo}
               onFlipBoard={() => {
@@ -755,12 +1076,12 @@ export function App() {
 
       <NewGameModal
         open={newGameModalOpen}
-        initialMode={config.mode}
+        initialMode={isOnline ? 'online' : config.mode}
         initialDifficulty={config.difficulty}
         initialColorChoice={config.colorChoice}
-        initialTimeControlId={config.timeControlId}
+        initialTimeControlId={activeTimeControlId}
         onClose={() => setNewGameModalOpen(false)}
-        onStart={startNewGame}
+        onStart={handleStartNewGame}
       />
     </div>
   );

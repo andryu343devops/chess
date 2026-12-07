@@ -9,6 +9,7 @@ interface PlayerStripProps {
   color: PlayerColor;
   isActiveTurn: boolean;
   isThinking?: boolean;
+  connectionStatus?: 'online' | 'offline' | 'waiting';
   hasClock: boolean;
   clockMs: number;
   capturedPieces: PieceSymbol[];
@@ -22,6 +23,7 @@ export function PlayerStrip({
   color,
   isActiveTurn,
   isThinking = false,
+  connectionStatus,
   hasClock,
   clockMs,
   capturedPieces,
@@ -55,13 +57,30 @@ export function PlayerStrip({
         </div>
 
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="font-semibold text-sm sm:text-base text-slate-100 truncate">
               {name}
             </span>
             {subtitle && (
               <span className="text-xs px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 truncate">
                 {subtitle}
+              </span>
+            )}
+            {connectionStatus === 'online' && (
+              <span className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                В сети
+              </span>
+            )}
+            {connectionStatus === 'offline' && (
+              <span className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                Не в сети
+              </span>
+            )}
+            {connectionStatus === 'waiting' && (
+              <span className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                Ожидание...
               </span>
             )}
             {isThinking ? (
