@@ -152,6 +152,9 @@ class StockfishService {
   }
 
   private async prepareSearch(reqId: number): Promise<void> {
+    if (reqId !== this.requestId) {
+      throw new StockfishCancelledError();
+    }
     await this.init();
     if (reqId !== this.requestId) {
       throw new StockfishCancelledError();

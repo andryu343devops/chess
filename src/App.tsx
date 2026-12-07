@@ -192,6 +192,8 @@ export function App() {
   const [newGameModalOpen, setNewGameModalOpen] = useState(false);
 
   const gameGenerationRef = useRef(0);
+  const clockRef = useRef(clock);
+  clockRef.current = clock;
   const onlineSessionRef = useRef<OnlineSessionState | null>(null);
   onlineSessionRef.current = onlineSession;
   const onlineClientRef = useRef<OnlineChessClient | null>(null);
@@ -403,7 +405,7 @@ export function App() {
       const nextOver = temp.isGameOver();
       const movedColor = moveResult.color;
       const nextClock = applyMoveClock(
-        clock,
+        clockRef.current,
         movedColor,
         timeControl.incrementMs,
         hasClock,
@@ -434,28 +436,32 @@ export function App() {
 
       return true;
     },
-    [chess, clock, timeControl.incrementMs, hasClock]
+    [chess, timeControl.incrementMs, hasClock]
   );
+
+  const commitOfflineMoveRef = useRef(commitOfflineMove);
+  commitOfflineMoveRef.current = commitOfflineMove;
+  const currentFen = chess.fen();
 
   // Trigger Stockfish bot move when in offline bot mode
   useEffect(() => {
     if (isOnline || config.mode !== 'bot' || isGameOver || currentTurn === config.playerColor) {
+      setIsBotThinking(false);
       return;
     }
 
     const gen = gameGenerationRef.current;
-    const fen = chess.fen();
     let cancelled = false;
 
     setIsBotThinking(true);
     setEngineError(null);
 
     stockfishService
-      .requestBotMove(fen, config.difficulty)
+      .requestBotMove(currentFen, config.difficulty)
       .then((botMove) => {
         if (cancelled || gen !== gameGenerationRef.current) return;
         setIsBotThinking(false);
-        commitOfflineMove(
+        commitOfflineMoveRef.current(
           botMove.from,
           botMove.to,
           botMove.promotion as 'q' | 'r' | 'b' | 'n' | undefined
@@ -479,8 +485,7 @@ export function App() {
     config.difficulty,
     currentTurn,
     isGameOver,
-    chess,
-    commitOfflineMove,
+    currentFen,
   ]);
 
   const isHumanTurn = isOnline
