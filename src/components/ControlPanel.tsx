@@ -81,14 +81,17 @@ export function ControlPanel({
 }: ControlPanelProps) {
   const [confirmResign, setConfirmResign] = useState(false);
   const [copied, setCopied] = useState(false);
-  const historyEndRef = useRef<HTMLDivElement | null>(null);
+  const historyListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setConfirmResign(false);
   }, [outcome.status, moves.length]);
 
   useEffect(() => {
-    historyEndRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const list = historyListRef.current;
+    if (list) {
+      list.scrollTop = list.scrollHeight;
+    }
   }, [moves.length]);
 
   const movePairs = useMemo(() => {
@@ -439,7 +442,10 @@ export function ControlPanel({
           <span className="text-xs text-slate-500">{moves.length} полуходов</span>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-2 space-y-0.5 text-sm font-mono">
+        <div
+          ref={historyListRef}
+          className="flex-1 overflow-y-auto p-2 space-y-0.5 text-sm font-mono"
+        >
           {movePairs.length === 0 ? (
             <div className="h-full flex items-center justify-center text-xs font-sans text-slate-500 py-8">
               Сделайте первый ход на доске
@@ -456,7 +462,6 @@ export function ControlPanel({
               </div>
             ))
           )}
-          <div ref={historyEndRef} />
         </div>
       </div>
     </aside>
